@@ -12,7 +12,7 @@ from fastapi import FastAPI
 from fastapi.middleware.trustedhost import TrustedHostMiddleware
 from fastapi.responses import HTMLResponse
 
-from . import containers, history
+from . import containers, fixes, history
 
 PAGE = Template((Path(__file__).parent / "page.html").read_text("utf-8"))
 INCIDENT = Template("""<article>
@@ -42,10 +42,6 @@ def incidents():
     return history.recent(100)
 
 
-def local_time(timestamp):
-    return datetime.fromisoformat(timestamp).astimezone().strftime("%d %b %Y, %H:%M")
-
-
 def status():
     try:
         states = containers.states()
@@ -58,8 +54,8 @@ def status():
 
 def show(incident):
     tone, result = RESULTS[incident["outcome"]]
-    fix = containers.FIX_NAMES[incident["action"]].format(incident["container"])
-    values = {**incident, "when": local_time(incident["happened_at"]), "fix": fix, "tone": tone, "result": result}
+    fix = fixes.FIX_NAMES[incident["action"]].format(incident["container"])
+    values = {**incident, "when": history.local_time(datetime.fromisoformat(incident["happened_at"])), "fix": fix, "tone": tone, "result": result}
     # Causes quote the logs of broken apps, so nothing may reach the page as HTML.
     return INCIDENT.substitute({key: escape(str(value)) for key, value in values.items()})
 
@@ -71,7 +67,7 @@ def page():
     html = PAGE.substitute(
         status=escape(status()),
         checked=checked,
-        checked_text=local_time(checked),
+        checked_text=history.local_time(datetime.fromisoformat(checked)),
         incidents="\n".join(map(show, history.recent(100))) or empty,
     )
     return HTMLResponse(html, headers={"Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'"})

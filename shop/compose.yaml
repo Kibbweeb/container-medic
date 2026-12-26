@@ -27,6 +27,7 @@ services:
     volumes: ["./db/init.sql:/docker-entrypoint-initdb.d/init.sql:ro"]
     labels:
       medic.enabled: "true"
+      medic.backup: postgres
     healthcheck:
       test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "shop"]
       start_period: 30s # the first start has to create the database

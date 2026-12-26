@@ -1,12 +1,12 @@
-"""Everything that touches Docker. Only containers labelled medic.enabled=true can be reached."""
+"""Looking at containers. Only those labelled medic.enabled=true can be reached, and nothing here changes them."""
 import difflib
 import io
 import re
 import tarfile
 import time
-from datetime import datetime
+from datetime import UTC, datetime
 from functools import cache
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 
 import docker
 from docker.errors import NotFound
@@ -15,39 +15,60 @@ DATA = Path(__file__).parent.parent / "data"
 MAX_CHARS = 4000
 MAX_DIFF = 2500  # leaves room for the explanation in one Telegram message
 MAX_BYTES = 64_000  # the most of a settings file or log that is ever read
+BACKUP_TIME = "%Y%m%dT%H%M%SZ"
 TAR_EXTRA = 10_240  # headers and padding around the file
 BROKEN = ("unhealthy", "exited", "dead", "paused", "restarting")
 
 # Every repeat is limited, so text written to be slow to search cannot freeze the agent.
-SECRET_NAME = (
-    r"(?:password|passwd|pwd|passphrase|secret|token|credential|authorization|(?:api|access|private)_?key)[\w.-]{0,64}[\"']?"
+SECRET_NAME = re.compile(
+    r"(?:password|passwd|pwd|passphrase|secret|token|credential|authorization|(?:api|access|private)_?key)"
+    r"[\w.-]{0,64}[\"']?\s{0,64}[:=]",
+    re.I,
 )
-# shortcut: hides common secret formats only, extend it before pointing this at real apps
-SECRETS = [
-    # Key files, including one whose end is missing
-    (re.compile(r"-----BEGIN [^-\n]{1,64}-----.*?(?:-----END [^-\n]{1,64}-----|\Z)", re.S), "[hidden]"),
-    # YAML text blocks: "password: |" and the indented lines below it
-    (re.compile(rf"^([ \t]*)(.*{SECRET_NAME}[ \t]*:[ \t]*)[|>].*(?:\n(?:\1[ \t]+.*|[ \t]*$))+", re.M | re.I), r"\1\2[hidden]"),
-    # Addresses: ://user:password@host
-    (re.compile(r"(://[^:/\s]{0,256}:)\S{1,2000}(?=@)"), r"\1[hidden]"),
-    (re.compile(r"(bearer\s{1,8})\S+", re.I), r"\1[hidden]"),
-    # name: value, where the value is quoted, a list, a group or the rest of the line
-    (
-        re.compile(
-            rf"({SECRET_NAME}\s{{0,64}}[:=]\s{{0,64}})"
-            r"""("(?:\\.|[^"\\])*"|'[^']*'|\[[^\]]{0,4000}\]|\{[^{}]{0,4000}\}|[^\r\n]+)""",
-            re.I,
-        ),
-        r"\1[hidden]",
-    ),
-]
+SECRET_VALUES = re.compile(r"(?<=:)(?<!://)\S{1,2000}(?=@)|(?<=bearer )\S+", re.I)
+
+
+def open_brackets(text):
+    return sum(text.count(c) for c in "[{(") - sum(text.count(c) for c in "]})")
+
+
+def hide(text):
+    """Text that is safe to share, and the list of what was hidden. Unsure means hidden.
+
+    Works line by line and keeps the number of lines. After a secret name it hides the rest of that line and every
+    line that still belongs to the value: indented deeper, inside open brackets, or a list below an empty value.
+    """
+    # shortcut: finds secrets by name or shape only, so do not point this at real apps without extending it
+    shown, hidden = [], []
+    start, end = text.find("-----BEGIN "), text.find("-----END ")
+    in_key_file = end != -1 and (start == -1 or end < start)  # the text starts in the middle of a key
+    secret_margin, depth, list_below = None, 0, False
+    for line in text.replace("\r\n", "\n").split("\n"):
+        content = line.strip()
+        margin = len(line) - len(line.lstrip())
+        in_key_file = in_key_file or "-----BEGIN " in line
+        belongs_to_secret = secret_margin is not None and (
+            depth > 0 or not content or margin > secret_margin or (list_below and content.startswith("-"))
+        )
+        if in_key_file or belongs_to_secret:
+            hidden.append(line)
+            shown.append("[hidden]" if content else "")
+            depth += open_brackets(line)
+            if "-----END " in line:
+                in_key_file = False
+            continue
+        secret_margin = None
+        if name := SECRET_NAME.search(line):
+            value, line = line[name.end() :], line[: name.end()]
+            hidden.append(value)
+            secret_margin, depth, list_below = margin, open_brackets(value), not value.strip()
+        hidden += SECRET_VALUES.findall(line)
+        shown.append(SECRET_VALUES.sub("[hidden]", line) + (" [hidden]" if name else ""))
+    return "\n".join(shown), hidden
 
 
 def redact(text):
-    text = text.replace("\r\n", "\n")
-    for pattern, replacement in SECRETS:
-        text = pattern.sub(replacement, text)
-    return text
+    return hide(text)[0]
 
 
 def shorten(text, limit):
@@ -174,10 +195,27 @@ def config_changes(container):
     except ValueError as error:
         return f"Cannot compare: {error}."
     # Hide secrets before comparing: a changed line on its own may not show that it belongs to a secret.
-    shown = changed_lines(redact(old), redact(new))
-    if len(changed_lines(old, new)) > len(shown):
-        shown.append("Hidden secret values also changed.")
-    return shorten("\n".join(shown), MAX_DIFF) or "No changes since it last worked."
+    (old, old_secrets), (new, new_secrets) = hide(old), hide(new)
+    changes = changed_lines(old, new)
+    if old_secrets != new_secrets:
+        changes.insert(0, "Hidden secret values also changed.")  # first, so shortening cannot remove it
+    return shorten("\n".join(changes), MAX_DIFF) or "No changes since it last worked."
+
+
+# --- backups ---
+
+
+def backup_folder(name):
+    return DATA / "backups" / name
+
+
+def backup_files(name):
+    """Oldest first."""
+    return sorted(backup_folder(name).glob("*.dump"))
+
+
+def backup_time(file):
+    return datetime.strptime(file.stem, BACKUP_TIME).replace(tzinfo=UTC)
 
 
 # --- tools the agent can use to look around ---
@@ -188,16 +226,24 @@ def list_containers():
     for container in watched():
         networks = container.attrs["NetworkSettings"]["Networks"].values()
         hostnames = {alias for network in networks for alias in network.get("Aliases") or []}
-        lines.append(f"{container.name}: {state(container)}, hostnames: {', '.join(sorted(hostnames)) or 'none'}")
+        line = f"{container.name}: {state(container)}, hostnames: {', '.join(sorted(hostnames)) or 'none'}"
+        if container.labels.get("medic.backup"):
+            files = backup_files(container.name)
+            line += f", newest backup: {backup_time(files[-1]).isoformat() if files else 'none'}"
+        lines.append(line)
     return "\n".join(lines)
 
 
 def read_logs(container):
-    logs = get(container).logs(tail=50, timestamps=True)
+    # Read more than is shown, so a secret that started earlier is still recognised.
+    logs = get(container).logs(tail=200, timestamps=True)
     if len(logs) > MAX_BYTES:
         # Drop the line that gets cut in half: a secret in it could have lost its name.
         logs = logs[-MAX_BYTES:].partition(b"\n")[2]
-    return redact(logs.decode(errors="replace"))[-MAX_CHARS:] or "There are no readable log lines."
+    lines = [line.partition(" ") for line in logs.decode(errors="replace").strip("\n").split("\n")]
+    texts = redact("\n".join(text for _, _, text in lines)).split("\n")
+    shown = [f"{when} {text}" for (when, _, _), text in zip(lines, texts, strict=True)][-50:]
+    return "\n".join(shown).strip()[-MAX_CHARS:] or "There are no readable log lines."
 
 
 def read_config(container):
@@ -206,39 +252,3 @@ def read_config(container):
         return "This container has no settings file."
     current = shorten(redact(config_text(fetch_config(target)[0])), MAX_CHARS) or "The settings file is missing or empty."
     return f"Current settings:\n{current}\n\nChanges since it last worked:\n{config_changes(target)}"
-
-
-# --- fixes, only ever run after a person approves ---
-
-
-def restart(container):
-    container.restart()
-
-
-def restore_config(container):
-    replaced, _ = fetch_config(container)
-    if replaced:
-        backup = DATA / "replaced" / f"{container.name}-{datetime.now():%Y%m%d-%H%M%S}.tar"
-        backup.parent.mkdir(parents=True, exist_ok=True)
-        backup.write_bytes(replaced)
-    container.put_archive(str(PurePosixPath(config_path(container)).parent), last_good_copy(container).read_bytes())
-    container.restart()
-
-
-FIXES = {"restart": restart, "restore_config": restore_config}
-FIX_NAMES = {
-    "restart": "Restart {}",
-    "restore_config": "Restore the last working settings of {}",
-    "ask_human": "No safe fix available",
-}
-
-
-def check_fix(name, action):
-    container = get(name)
-    if action == "restore_config" and not last_good_copy(container).exists():
-        raise ValueError(f"'{name}' has no last working settings to restore")
-    return container
-
-
-def apply_fix(name, action):
-    FIXES[action](check_fix(name, action))

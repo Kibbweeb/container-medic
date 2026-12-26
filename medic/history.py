@@ -21,6 +21,10 @@ def now(ago=timedelta()):
     return (datetime.now(UTC) - ago).isoformat(timespec="seconds")
 
 
+def local_time(moment):
+    return moment.astimezone().strftime("%d %b %Y, %H:%M")
+
+
 def record(broken, proposal, outcome):
     names = ", ".join(f"{name} ({state})" for name, state in broken.items())
     values = (now(), names, proposal["container"], proposal["action"], proposal["cause"], outcome)

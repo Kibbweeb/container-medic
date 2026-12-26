@@ -4,6 +4,7 @@ import itertools
 import json
 import tarfile
 import time
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 
 import httpx
@@ -15,7 +16,7 @@ from langgraph.types import Command
 from openai.types.chat import ChatCompletionMessage
 
 from medic import __main__ as program
-from medic import agent, containers, history, skills, telegram, web
+from medic import agent, backups, containers, fixes, history, skills, telegram, web
 from medic.graph import build
 
 STARTED = "2026-01-01T12:00:00.123456789Z"
@@ -48,6 +49,9 @@ class FakeContainer:
 
     def restart(self):
         self.restarts += 1
+        self.heal()
+
+    def heal(self):
         self.attrs["State"]["Health"]["Status"] = "healthy"
 
 
@@ -89,7 +93,7 @@ def test_only_an_explicit_yes_applies_the_fix(shop, answer, restarts, host):
     break_config(shop)
     graph, thread = build(FakeModel(("read_config", {"container": "shop-web"}), RESTORE)), {"configurable": {"thread_id": "1"}}
     paused = graph.invoke({"broken": {"shop-web": "unhealthy"}}, thread)
-    assert '+{"db_host": "db-old"}' in paused["__interrupt__"][0].value["changes"]
+    assert '+{"db_host": "db-old"}' in paused["__interrupt__"][0].value["details"]
     assert shop.restarts == 0
     result = graph.invoke(Command(resume=answer), thread)
     assert (shop.restarts, json.loads(shop.config)["db_host"]) == (restarts, host)
@@ -98,7 +102,7 @@ def test_only_an_explicit_yes_applies_the_fix(shop, answer, restarts, host):
 
 def test_replaced_settings_are_kept(shop, tmp_path):
     break_config(shop)
-    containers.apply_fix("shop-web", "restore_config")
+    fixes.apply_fix("shop-web", "restore_config")
     [replaced] = (tmp_path / "replaced").iterdir()
     assert "db-old" in containers.config_text(replaced.read_bytes())
 
@@ -153,6 +157,11 @@ def test_settings_edited_after_startup_are_not_saved_as_good(shop):
         "db:\r\n  password: |\r\n    one\r\n\r\n    hunter2\r\n  port: 1",
         '"tokens": [\n  "hunter2"\n]',
         '"credentials": {\n  "user": "hunter2"\n}',
+        '"tokens": [\n["a"],\n["hunter2"]\n]',
+        '{"port": 1, "tokens": [["a"], "hunter2"]}',
+        "password: [a]hunter2",
+        "tokens:\n- one\n- hunter2\nport: 1",
+        "hunter2\n-----END PRIVATE KEY-----\nready",
     ],
 )
 def test_secrets_are_hidden(text):
@@ -352,11 +361,20 @@ def test_page_explains_when_there_is_nothing_to_show(shop, monkeypatch):
 
 
 def test_hiding_secrets_keeps_the_settings_around_them():
-    text = "db:\n  password: |\n    one\n    two\n  port: 5432"
-    assert containers.redact(text) == "db:\n  password: [hidden]\n  port: 5432"
+    text = 'db:\n  password: |\n    one\n    two\n  port: 5432\n"tokens": [\n  "one"\n],\n"host": "db"'
+    visible = 'db:\n  password: [hidden]\n[hidden]\n[hidden]\n  port: 5432\n"tokens": [hidden]\n[hidden]\n[hidden]\n"host": "db"'
+    assert containers.redact(text) == visible
 
 
-@pytest.mark.parametrize("piece", ["a", "password", "token:[", "token:{", 'token:"', "://a:", "-----BEGIN A-----", "secret: |\n ", "bearer "])
+def test_secrets_over_several_log_lines_are_hidden(shop, monkeypatch):
+    lines = ["starting", "-----BEGIN PRIVATE KEY-----", *["hunter2"] * 60, "-----END PRIVATE KEY-----", "db password:", "  hunter2", "ready"]
+    log = "".join(f"2026-01-01T00:00:00Z {line}\n" for line in lines).encode()
+    monkeypatch.setattr(shop, "logs", lambda tail, **_: b"\n".join(log.split(b"\n")[-tail - 1 :]))
+    shown = containers.read_logs("shop-web")
+    assert "hunter2" not in shown and shown.endswith("Z ready") and len(shown.split("\n")) == 50
+
+
+@pytest.mark.parametrize("piece", ["a", " ", "\t", "\n", " \n", "[", "password", "password:\n ", "token:[", "token:{", 'token:"', "://a:", "-----BEGIN A-----", "secret: |\n ", "bearer "])
 def test_hostile_text_cannot_freeze_the_agent(piece):
     started = time.monotonic()
     containers.redact(piece * (containers.MAX_BYTES // len(piece)))
@@ -391,10 +409,18 @@ def test_changed_secrets_are_mentioned_but_never_shown(shop):
     assert "db-old" in changes and "Hidden secret values also changed" in changes and "hunter2" not in changes
 
 
+def test_changed_secrets_are_mentioned_even_when_other_changes_are_cut_off(shop):
+    shop.config = "password: old\n" + "a: 1\n" * 2000
+    containers.save_last_good()
+    shop.config = "password: new\n" + "b: 2\n" * 2000
+    changes = containers.config_changes(shop)
+    assert changes.startswith("Hidden secret values also changed") and "more characters not shown" in changes
+
+
 def test_half_a_log_line_is_dropped(shop, monkeypatch):
-    line = b"password=" + b"x" * containers.MAX_BYTES + b"hunter2\nlast line"
+    line = b"now password=" + b"x" * containers.MAX_BYTES + b"hunter2\nnow last line"
     monkeypatch.setattr(shop, "logs", lambda **_: line)
-    assert containers.read_logs("shop-web") == "last line"
+    assert containers.read_logs("shop-web") == "now last line"
 
 
 def test_page_refuses_other_host_names(shop):
@@ -408,3 +434,125 @@ def test_cut_off_changes_are_announced_before_approval(shop, bot):
     bot.taps = [(OWNER, "Reject")]
     bot.ask(f"Fix: restore\n\n{changes}", lambda: False)
     assert "more characters not shown]" in bot.sent[0][1]["text"]
+
+
+# --- backups ---
+
+
+class FakeDatabase(FakeContainer):
+    """The "database" is just some bytes. Restoring replaces them."""
+
+    def __init__(self):
+        super().__init__("shop-db")
+        self.labels = {"medic.backup": "postgres"}
+        self.data, self.uploaded, self.fail = b"PGDMP good", None, None
+
+    def put_archive(self, _, data):
+        self.uploaded = containers.config_text(data).encode()
+
+    def execute(self, command):
+        if self.fail and self.fail in command:
+            return 1, b"", b"FATAL: disk is full"
+        if "pg_dump" in command:
+            return 0, self.data, b""
+        if "pg_restore" in command:
+            self.data = self.uploaded
+            self.heal()
+        return 0, b"", b""
+
+
+@pytest.fixture
+def db(shop, monkeypatch):
+    database = FakeDatabase()
+    monkeypatch.setattr(containers, "watched", lambda: [shop, database])
+    monkeypatch.setattr(backups, "execute", lambda container, command: container.execute(command))
+    monkeypatch.setattr(backups, "unconfirmed", {})
+    monkeypatch.setattr(backups, "tried", {})
+    return database
+
+
+def pass_time(monkeypatch, **amount):
+    later = datetime.now(UTC) + timedelta(**amount)
+    monkeypatch.setattr(backups, "datetime", SimpleNamespace(now=lambda zone=None: later))
+
+
+def saved():
+    return [file.read_bytes() for file in containers.backup_files("shop-db")]
+
+
+def test_backup_counts_only_after_everything_stayed_healthy(db, monkeypatch):
+    backups.check(True)
+    assert saved() == []
+    pass_time(monkeypatch, minutes=3)
+    backups.check(True)
+    backups.check(True)
+    assert saved() == [b"PGDMP good"] and backups.unconfirmed == {}
+
+
+def test_backup_is_thrown_away_if_something_breaks_first(db, monkeypatch):
+    db.data = b"PGDMP damaged"
+    backups.check(True)
+    backups.check(False)
+    db.data = b"PGDMP good"
+    backups.check(True)
+    pass_time(monkeypatch, minutes=3)
+    backups.check(True)
+    assert saved() == [b"PGDMP good"]
+
+
+def test_only_the_newest_backups_are_kept(db):
+    for hour in range(backups.KEEP + 3):
+        backups.save("shop-db", datetime(2026, 1, 1, tzinfo=UTC) + timedelta(hours=hour), str(hour).encode())
+    assert saved()[0] == b"3" and len(saved()) == backups.KEEP
+
+
+def test_failed_backup_is_reported_once_an_hour(db, monkeypatch):
+    db.fail = "pg_dump"
+    assert ["disk is full" in problem for problem in backups.check(True)] == [True]
+    assert backups.check(True) == []
+    pass_time(monkeypatch, minutes=61)
+    assert len(backups.check(True)) == 1
+
+
+RESTORE_BACKUP = ("propose_fix", {"container": "shop-db", "action": "restore_backup", "cause": "The products table is gone."})
+
+
+def lose_data(shop, db):
+    backups.save("shop-db", datetime.now(UTC) - timedelta(minutes=40), b"PGDMP good")
+    db.data = b"PGDMP damaged"
+    shop.attrs["State"]["Health"]["Status"] = "unhealthy"
+    db.heal = shop.heal
+
+
+def test_restore_uses_the_approved_backup_and_keeps_the_current_data(shop, db, tmp_path):
+    lose_data(shop, db)
+    graph, thread = build(FakeModel(RESTORE_BACKUP)), {"configurable": {"thread_id": "1"}}
+    paused = graph.invoke({"broken": {"shop-web": "unhealthy"}}, thread)
+    assert "(40 min ago)" in paused["__interrupt__"][0].value["details"]
+    backups.save("shop-db", datetime.now(UTC), b"PGDMP newer, never shown to the person")
+    assert graph.invoke(Command(resume=True), thread)["fixed"]
+    assert db.data == b"PGDMP good"
+    assert [file.read_bytes() for file in (tmp_path / "replaced").iterdir()] == [b"PGDMP damaged"]
+
+
+def test_nothing_is_restored_if_the_current_data_cannot_be_copied(shop, db):
+    lose_data(shop, db)
+    db.fail = "pg_dump"
+    graph, thread = build(FakeModel(RESTORE_BACKUP)), {"configurable": {"thread_id": "1"}}
+    graph.invoke({"broken": {"shop-web": "unhealthy"}}, thread)
+    assert graph.invoke(Command(resume=True), thread)["fixed"] is False
+    assert db.data == b"PGDMP damaged"
+
+
+def test_agent_sees_backups_and_cannot_restore_without_one(db):
+    assert "newest backup: none" in containers.list_containers()
+    assert "no backup" in agent.run_tool(*[RESTORE_BACKUP[0], json.dumps(RESTORE_BACKUP[1])])
+    backups.save("shop-db", datetime(2026, 1, 1, tzinfo=UTC), b"PGDMP")
+    assert "newest backup: 2026-01-01T00:00:00+00:00" in containers.list_containers()
+
+
+def test_endless_backup_output_is_refused(monkeypatch):
+    api = SimpleNamespace(exec_create=lambda *_: {"Id": "1"}, exec_start=lambda *_, **__: itertools.repeat((b"x" * 1000, None)))
+    monkeypatch.setattr(backups, "MAX_BYTES", 50_000)
+    with pytest.raises(ValueError, match="larger than"):
+        backups.execute(SimpleNamespace(id="1", client=SimpleNamespace(api=api)), "pg_dump")

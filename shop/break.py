@@ -1,4 +1,4 @@
-"""Break the demo shop on purpose: python shop/break.py wrong-db-address | stop-db"""
+"""Break the demo shop on purpose: python shop/break.py wrong-db-address | stop-db | delete-products"""
 import subprocess
 import sys
 
@@ -8,6 +8,7 @@ FAILURES = {
         ["docker", "restart", "shop-web"],
     ],
     "stop-db": [["docker", "stop", "shop-db"]],
+    "delete-products": [["docker", "exec", "shop-db", "psql", "-U", "shop", "-c", "DROP TABLE products"]],
 }
 
 if len(sys.argv) != 2 or sys.argv[1] not in FAILURES:

@@ -28,9 +28,11 @@ The demo shop is at http://localhost:8080. In a second terminal, break it:
 ```powershell
 .venv\Scripts\python shop/break.py wrong-db-address
 .venv\Scripts\python shop/break.py stop-db
+.venv\Scripts\python shop/break.py delete-products
 ```
 
-Both failures show the same kind of error on the website, so the agent has to find out which one it is.
+The first two show the same kind of error on the website, so the agent has to find out which one it is.
+The third one deletes real data. Wait for "Backup of shop-db saved" first, about two minutes after the start.
 To reset the shop, run `docker compose -f shop/compose.yaml up -d --force-recreate --wait`.
 
 ## Approve on your phone
@@ -42,6 +44,17 @@ To reset the shop, run `docker compose -f shop/compose.yaml up -d --force-recrea
 The bot asks Telegram for new answers, so it works from a laptop without a public server.
 Without a token, approval happens in the terminal.
 
+## Backup and restore
+
+- A PostgreSQL container labelled `medic.backup: postgres` is backed up every hour with `pg_dump`. The last 24 backups
+  are kept in `data/backups`.
+- A backup is saved only after everything has stayed healthy for two more minutes, so damaged data does not replace good data.
+- Before you approve a restore, you see how old the backup is. The current database is copied to `data/replaced` first.
+- A restore puts back everything or changes nothing.
+
+Limits: PostgreSQL only, up to 500 MB, and one database per container. Data that is wrong but does not break the app is
+backed up like any other. The backups are not encrypted and are on the same computer, so they do not survive a disk failure.
+
 ## Memory and repair guides
 
 - Every incident is saved in `data/history.db`. The agent sees the last five, and you are told when a container keeps
@@ -51,14 +64,15 @@ Without a token, approval happens in the terminal.
 
 ## Safety
 
-- The agent has no shell. It can only read, or propose `restart`, `restore_config` or `ask_human`.
+- The agent has no shell and writes no database commands. It can only read, or propose `restart`, `restore_config`,
+  `restore_backup` or `ask_human`.
 - It can only reach containers labelled `medic.enabled=true`. Code enforces this, not the prompt.
 - Nothing changes without approval, and a settings fix shows the real difference first.
 - On Telegram, only the owner's account can approve, and buttons from old requests do nothing.
 - A rejected fix is not suggested again until the container has recovered.
 - Common secret formats are hidden before logs or settings reach the model.
-- If no safe action fits, such as lost data, it says so and leaves the problem to a person.
-- Replaced settings are kept in `data/replaced`.
+- If no safe action fits, such as lost data without a backup, it says so and leaves the problem to a person.
+- Replaced settings and databases are kept in `data/replaced`.
 
 ## Choosing the model
 

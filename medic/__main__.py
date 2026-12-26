@@ -10,7 +10,7 @@ from docker.errors import DockerException
 from dotenv import load_dotenv
 from langgraph.types import Command
 
-from . import agent, containers, history, web
+from . import agent, backups, containers, fixes, history, web
 from .graph import build
 from .telegram import Telegram
 
@@ -46,9 +46,9 @@ def handle(graph, person, broken):
         person.tell(report)
         outcome = "needs a person"
     else:
-        report += f"\n\nFix: {containers.FIX_NAMES[proposal['action']].format(proposal['container'])}"
-        if changes := result["__interrupt__"][0].value.get("changes"):
-            report += f"\n\nThis undoes these settings changes:\n{changes}"
+        report += f"\n\nFix: {fixes.FIX_NAMES[proposal['action']].format(proposal['container'])}"
+        if details := result["__interrupt__"][0].value.get("details"):
+            report += f"\n\n{details}"
         approved = person.ask(report, containers.all_healthy)
         if approved is None or containers.all_healthy():
             outcome = "recovered"
@@ -66,6 +66,8 @@ def watch(graph, person):
         containers.save_last_good()
         states = containers.states()
         broken = {name: state for name, state in states.items() if state in containers.BROKEN}
+        for problem in backups.check(all(state == "healthy" for state in states.values())):
+            person.tell(problem)
         left_alone = {name for name in left_alone if states.get(name) != "healthy"}
         # Two checks in a row, so a normal restart does not count as a failure.
         confirmed = {name: state for name, state in broken.items() if name in seen_broken}

@@ -7,7 +7,7 @@ from docker.errors import APIError
 from openai import OpenAI
 from pydantic import BaseModel, Field
 
-from . import containers, history, skills
+from . import containers, fixes, history, skills
 
 MAX_STEPS = 10
 
@@ -22,9 +22,10 @@ SYSTEM = """You diagnose broken Docker containers and propose one fix for a pers
 
 class Proposal(BaseModel):
     container: str = Field(description="Exact name of the container to fix")
-    action: Literal["restart", "restore_config", "ask_human"] = Field(
+    action: Literal["restart", "restore_config", "restore_backup", "ask_human"] = Field(
         description="restart: start or restart the container. "
         "restore_config: put back the last working settings file, then restart. "
+        "restore_backup: put back the newest backup of a database container. Later changes are lost, so only for missing data. "
         "ask_human: do nothing and leave it to a person."
     )
     # The limit keeps a long explanation from pushing the actual fix out of the approval message.
@@ -64,7 +65,7 @@ def run_tool(name, arguments):
         if name == "propose_fix":
             proposal = Proposal(**values)
             if proposal.action != "ask_human":
-                containers.check_fix(proposal.container, proposal.action)
+                fixes.check_fix(proposal.container, proposal.action)
             return proposal
         if name not in READ_TOOLS:
             return f"Error: there is no tool called {name}"

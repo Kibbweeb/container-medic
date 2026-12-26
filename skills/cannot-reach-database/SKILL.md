@@ -13,4 +13,4 @@ The app shows the error, but the cause is often somewhere else. Work through the
 4. If the settings did not change and the database is healthy, propose restart on the app once. If past incidents show
    that this already failed, propose ask_human.
 
-Missing tables or missing data are not connection problems. No available action brings data back, so propose ask_human.
+Missing tables or missing data are not connection problems. Use the missing-data guide for those.
