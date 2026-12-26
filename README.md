@@ -62,7 +62,7 @@ Without a token, approval happens in the terminal.
 
 ## Choosing the model
 
-It uses Gemini 3.5 Flash-Lite on the free tier. When I tested it on 27 December 2026, the larger free models were
+It uses Gemini 3.5 Flash-Lite on the free tier. In tests on 27 December 2026, the larger free models were
 overloaded or took over 15 seconds per reply, while Flash-Lite replied in about a second and diagnosed both demo failures.
 If the model is unavailable, the agent reports the failure anyway and keeps retrying.
 

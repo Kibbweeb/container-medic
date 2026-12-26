@@ -10,6 +10,8 @@ import uuid
 import requests
 from dotenv import load_dotenv
 
+from .containers import shorten
+
 MAX_TEXT = 3900  # Telegram refuses messages over 4096 characters
 
 
@@ -49,12 +51,12 @@ class Telegram:
 
     def tell(self, text):
         print(text)
-        self.try_call("sendMessage", chat_id=self.chat_id, text=text[:MAX_TEXT])
+        self.try_call("sendMessage", chat_id=self.chat_id, text=shorten(text, MAX_TEXT))
 
     def ask(self, text, no_longer_needed):
         """True for approve, False for reject, None if the problem went away first."""
         print(f"{text}\n\nWaiting for your answer on Telegram...")
-        text = text[:MAX_TEXT]
+        text = shorten(text, MAX_TEXT)
         request = uuid.uuid4().hex[:8]
         buttons = [[{"text": label, "callback_data": f"{label}:{request}"} for label in ("Approve", "Reject")]]
         message = None

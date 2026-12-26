@@ -13,16 +13,19 @@ from docker.errors import NotFound
 
 DATA = Path(__file__).parent.parent / "data"
 MAX_CHARS = 4000
+MAX_DIFF = 2500  # leaves room for the explanation in one Telegram message
+MAX_CONFIG_BYTES = 1_000_000
+NOT_A_FILE = 0x8F280000  # the bits Docker sets for folders, links, devices and so on
 BROKEN = ("unhealthy", "exited", "dead", "paused", "restarting")
 
 # shortcut: hides common secret formats only, extend it before pointing this at real apps
 SECRETS = [
-    (re.compile(r"(://[^:/\s]+:)[^@\s]+(?=@)"), r"\1[hidden]"),
+    (re.compile(r"(://[^:/\s@]*:)[^@\s]+(?=@)"), r"\1[hidden]"),
     (re.compile(r"(bearer\s+)\S+", re.I), r"\1[hidden]"),
     (
         re.compile(
-            r"""(["']?[\w.-]*(?:password|passwd|secret|token|api_?key)[\w.-]*["']?\s*[:=]\s*)"""
-            r"""("(?:\\.|[^"\\])*"|'[^']*'|[^\s,;&]+)""",
+            r"""(["']?[\w.-]*(?:password|passwd|pwd|passphrase|secret|token|credential|authorization|(?:api|access|private)_?key)[\w.-]*["']?\s*[:=]\s*)"""
+            r"""("(?:\\.|[^"\\])*"|'[^']*'|[^\r\n]+)""",
             re.I,
         ),
         r"\1[hidden]",
@@ -34,6 +37,11 @@ def redact(text):
     for pattern, replacement in SECRETS:
         text = pattern.sub(replacement, text)
     return text
+
+
+def shorten(text, limit):
+    """Cut long text and say so, because a person may be approving what they read."""
+    return text if len(text) <= limit else f"{text[:limit]}\n[{len(text) - limit} more characters not shown]"
 
 
 @cache
@@ -91,9 +99,12 @@ def fetch_config(container):
     """The settings file as a tar archive, plus its details. (None, None) if the file is missing."""
     try:
         chunks, details = container.get_archive(config_path(container))
-        return b"".join(chunks), details
     except NotFound:
         return None, None
+    # The app inside the container controls this path, so check it before reading.
+    if details["mode"] & NOT_A_FILE or details["size"] > MAX_CONFIG_BYTES:
+        raise ValueError(f"the settings path of '{container.name}' is not a normal file under 1 MB")
+    return b"".join(chunks), details
 
 
 def config_text(archive):
@@ -108,7 +119,11 @@ def save_last_good():
     for container in watched():
         if not config_path(container) or state(container) != "healthy":
             continue
-        archive, details = fetch_config(container)
+        try:
+            archive, details = fetch_config(container)
+        except ValueError as error:
+            print(f"  No copy saved: {error}")
+            continue
         started = datetime.fromisoformat(container.attrs["State"]["StartedAt"])
         # A file edited after startup is not in use yet, so a healthy status proves nothing about it.
         if archive is None or datetime.fromisoformat(details["mtime"]) > started:
@@ -125,9 +140,12 @@ def config_changes(container):
     if not copy.exists():
         return "No last working copy is saved."
     old = config_text(copy.read_bytes()).splitlines()
-    new = config_text(fetch_config(container)[0]).splitlines()
+    try:
+        new = config_text(fetch_config(container)[0]).splitlines()
+    except ValueError as error:
+        return f"Cannot compare: {error}."
     diff = "\n".join(difflib.unified_diff(old, new, "last working", "current", lineterm="", n=0))
-    return redact(diff)[:MAX_CHARS] or "No changes since it last worked."
+    return shorten(redact(diff), MAX_DIFF) or "No changes since it last worked."
 
 
 # --- tools the agent can use to look around ---
@@ -151,7 +169,7 @@ def read_config(container):
     target = get(container)
     if not config_path(target):
         return "This container has no settings file."
-    current = redact(config_text(fetch_config(target)[0]))[:MAX_CHARS] or "The settings file is missing or empty."
+    current = shorten(redact(config_text(fetch_config(target)[0])), MAX_CHARS) or "The settings file is missing or empty."
     return f"Current settings:\n{current}\n\nChanges since it last worked:\n{config_changes(target)}"
 
 

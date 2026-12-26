@@ -9,6 +9,7 @@ import requests
 import uvicorn
 from docker.errors import DockerException
 from fastapi import FastAPI
+from fastapi.middleware.trustedhost import TrustedHostMiddleware
 from fastapi.responses import HTMLResponse
 
 from . import containers, history
@@ -32,6 +33,8 @@ RESULTS = {
 }
 
 app = FastAPI(title="Container Medic")
+# Stops other websites from reading this page through a domain name that points at this computer.
+app.add_middleware(TrustedHostMiddleware, allowed_hosts=["localhost", "127.0.0.1"])
 
 
 @app.get("/api/incidents")

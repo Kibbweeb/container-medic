@@ -33,13 +33,13 @@ class FakeContainer:
         self.name, self.status, self.config, self.edited = name, "running", config, edited
         self.labels = {"medic.config": "/app/settings.json"} if config else {}
         self.attrs = {"State": {"Health": {"Status": health}, "StartedAt": STARTED}, "NetworkSettings": {"Networks": {}}}
-        self.restarts = 0
+        self.restarts, self.mode = 0, 0o644
 
     def logs(self, **_):
         return b"ERROR failed to resolve host 'db-old'"
 
     def get_archive(self, _):
-        return [archive(self.config)], {"mtime": self.edited}
+        return [archive(self.config)], {"mtime": self.edited, "mode": self.mode, "size": len(self.config)}
 
     def put_archive(self, _, data):
         self.config = containers.config_text(data)
@@ -104,7 +104,7 @@ def test_replaced_settings_are_kept(shop, tmp_path):
 @pytest.mark.parametrize(
     "arguments, complaint",
     [
-        ({"container": "mongodb-praktikum", "action": "restart", "cause": "x"}, "not an allowed container"),
+        ({"container": "someone-elses-database", "action": "restart", "cause": "x"}, "not an allowed container"),
         ({"container": "shop-web", "action": "delete", "cause": "x"}, "restart"),
         ({"container": "shop-web"}, "action"),
     ],
@@ -139,6 +139,11 @@ def test_settings_edited_after_startup_are_not_saved_as_good(shop):
         "API_KEY=hunter2",
         "postgres://shop:hunter2@db:5432/shop",
         "Authorization: Bearer hunter2",
+        "Authorization: Basic hunter2",
+        "redis://:hunter2@cache:6379",
+        "password: correct horse hunter2",
+        "DB_PASSWORD=abc,hunter2",
+        "Server=db;Pwd=hunter2;",
     ],
 )
 def test_secrets_are_hidden(text):
@@ -290,7 +295,7 @@ def test_network_errors_never_show_the_token(monkeypatch, capsys):
 def test_every_outcome_is_remembered(shop, monkeypatch):
     break_config(shop)
     watch_for(monkeypatch, 4, FakeModel(RESTORE), FakePerson(answer=False))
-    [incident] = TestClient(web.app).get("/api/incidents").json()
+    [incident] = TestClient(web.app, base_url="http://localhost").get("/api/incidents").json()
     assert (incident["container"], incident["action"], incident["outcome"]) == ("shop-web", "restore_config", "rejected")
 
 
@@ -323,7 +328,7 @@ def test_long_explanations_are_refused(shop):
 @pytest.mark.parametrize("outcome", program.OUTCOMES)
 def test_page_shows_every_outcome_without_running_log_content(shop, outcome):
     history.record({"shop-web": "unhealthy"}, dict(RESTORE[1], cause="<script>alert(1)</script>"), outcome)
-    page = TestClient(web.app).get("/").text
+    page = TestClient(web.app, base_url="http://localhost").get("/").text
     assert "Everything is healthy" in page and web.RESULTS[outcome][1] in page
     assert "<script>" not in page and "&lt;script&gt;" in page
 
@@ -333,5 +338,28 @@ def test_page_explains_when_there_is_nothing_to_show(shop, monkeypatch):
         raise requests.ConnectionError
 
     monkeypatch.setattr(containers, "watched", unreachable)
-    page = TestClient(web.app).get("/").text
+    page = TestClient(web.app, base_url="http://localhost").get("/").text
     assert "Nothing has broken yet" in page and "Docker is not answering" in page
+
+
+@pytest.mark.parametrize("mode, size", [(1 << 31 | 0o755, 10), (1 << 27 | 0o777, 10), (0o644, 2_000_000)])
+def test_folders_links_and_huge_settings_do_not_stop_the_watcher(shop, monkeypatch, mode, size):
+    good = containers.last_good_copy(shop).read_bytes()
+    monkeypatch.setattr(shop, "get_archive", lambda _: ([b"not a tar file"], {"mtime": shop.edited, "mode": mode, "size": size}))
+    containers.save_last_good()
+    assert containers.last_good_copy(shop).read_bytes() == good
+    assert "not a normal file" in containers.config_changes(shop)
+    assert agent.run_tool("read_config", '{"container": "shop-web"}').startswith("Error")
+
+
+def test_page_refuses_other_host_names(shop):
+    assert TestClient(web.app, base_url="http://evil.example").get("/api/incidents").status_code == 400
+
+
+def test_cut_off_changes_are_announced_before_approval(shop, bot):
+    shop.config = "\n".join(f"line {number}" for number in range(2000))
+    changes = containers.config_changes(shop)
+    assert "more characters not shown]" in changes
+    bot.taps = [(OWNER, "Reject")]
+    bot.ask(f"Fix: restore\n\n{changes}", lambda: False)
+    assert "more characters not shown]" in bot.sent[0][1]["text"]
