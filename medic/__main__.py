@@ -101,6 +101,7 @@ def main():
         sys.exit("Run `python -m medic.telegram` to find your TELEGRAM_CHAT_ID, then put it in the .env file.")
     if not containers.watched():
         sys.exit("No containers are labelled medic.enabled=true. Start the demo shop first, see README.md.")
+    containers.make_data_folder()
     person = Telegram(token, chat_id) if token else Terminal()
     person.tell(f"Watching {', '.join(containers.states())}.")
     web.start()

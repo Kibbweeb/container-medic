@@ -2,6 +2,8 @@
 import io
 import itertools
 import json
+import os
+import random
 import tarfile
 import time
 from datetime import UTC, datetime, timedelta
@@ -162,6 +164,14 @@ def test_settings_edited_after_startup_are_not_saved_as_good(shop):
         "password: [a]hunter2",
         "tokens:\n- one\n- hunter2\nport: 1",
         "hunter2\n-----END PRIVATE KEY-----\nready",
+        'SECRET="one\nhunter2"',
+        "password:\nhunter2",
+        "password:\nsecret:\nhunter2",
+        "PASSWORD=one\\\nhunter2",
+        '"tokens": [\n"a]b",\n"hunter2"\n]',
+        '{"password": "x"}, "tokens": [\n"hunter2"\n]',
+        '{"key": "-----BEGIN KEY-----END KEY-----", "tokens": [\n"hunter2"\n]}',
+        r'{"message": "{\"password\": \"hunter2\"}"}',
     ],
 )
 def test_secrets_are_hidden(text):
@@ -364,6 +374,39 @@ def test_hiding_secrets_keeps_the_settings_around_them():
     text = 'db:\n  password: |\n    one\n    two\n  port: 5432\n"tokens": [\n  "one"\n],\n"host": "db"'
     visible = 'db:\n  password: [hidden]\n[hidden]\n[hidden]\n  port: 5432\n"tokens": [hidden]\n[hidden]\n[hidden]\n"host": "db"'
     assert containers.redact(text) == visible
+
+
+def random_value(chance, text, depth=0):
+    kind = chance.choice(["text", "list", "group"]) if depth < 3 else "text"
+    if kind == "text":
+        noise = [chance.choice(["a", " ", "[", "]", "{", "}", '"', "'", "\\", "\n", ":", ",", "="]) for _ in range(4)]
+        return "".join(noise[:2]) + text + "".join(noise[2:])
+    values = [random_value(chance, text, depth + 1) for _ in range(chance.randint(0, 3))]
+    return values if kind == "list" else {f"name{number}": value for number, value in enumerate(values)}
+
+
+def test_no_secret_survives_in_random_settings():
+    chance = random.Random(1)
+    for _ in range(3000):
+        names = chance.sample(["host", "db_password", "port", "tokens", "apiKey", "title"], 4)
+        settings = {name: random_value(chance, "visible" if name in ("host", "port", "title") else "hunter2") for name in names}
+        text = json.dumps(chance.choice([settings, [settings, settings], {"app": settings}]), indent=chance.choice([None, 0, 2, "\t"]))
+        for version in (text, json.dumps({"message": text}), f"settings = {text}\ndone"):
+            shown = containers.redact(version)
+            assert "hunter2" not in shown, version
+            assert shown.count("\n") == version.count("\n")
+
+
+def test_an_apostrophe_does_not_hide_the_rest_of_the_log():
+    assert containers.redact("password: don't know\nshop started") == "password: [hidden]\nshop started"
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows does not use these permissions")
+def test_other_accounts_cannot_open_the_data_folder(monkeypatch, tmp_path):
+    monkeypatch.setattr(containers, "DATA", tmp_path / "data")
+    (tmp_path / "data").mkdir(mode=0o755)
+    containers.make_data_folder()
+    assert (tmp_path / "data").stat().st_mode & 0o777 == 0o700
 
 
 def test_secrets_over_several_log_lines_are_hidden(shop, monkeypatch):

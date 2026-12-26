@@ -22,48 +22,73 @@ BROKEN = ("unhealthy", "exited", "dead", "paused", "restarting")
 # Every repeat is limited, so text written to be slow to search cannot freeze the agent.
 SECRET_NAME = re.compile(
     r"(?:password|passwd|pwd|passphrase|secret|token|credential|authorization|(?:api|access|private)_?key)"
-    r"[\w.-]{0,64}[\"']?\s{0,64}[:=]",
+    r"[\w.-]{0,64}\\{0,3}[\"']?\s{0,64}[:=]",
     re.I,
 )
 SECRET_VALUES = re.compile(r"(?<=:)(?<!://)\S{1,2000}(?=@)|(?<=bearer )\S+", re.I)
 
 
-def open_brackets(text):
-    return sum(text.count(c) for c in "[{(") - sum(text.count(c) for c in "]})")
+def scan(text, depth, quote):
+    """Follow brackets and quotes. Returns how many brackets are open, and the open quote mark if there is one."""
+    before, escaped = "", False
+    for char in text:
+        if escaped:
+            escaped = False
+        elif char == "\\":
+            escaped = True
+        elif quote:
+            quote = None if char == quote else quote
+        elif char in "\"'" and (before in "[{(,:=" or before == char):  # not the apostrophe in "don't"
+            quote = char
+        elif char in "[{(":
+            depth += 1
+        elif char in "]})":
+            depth = max(depth - 1, 0)
+        if not char.isspace():
+            before = char
+    return depth, quote
 
 
 def hide(text):
     """Text that is safe to share, and the list of what was hidden. Unsure means hidden.
 
     Works line by line and keeps the number of lines. After a secret name it hides the rest of that line and every
-    line that still belongs to the value: indented deeper, inside open brackets, or a list below an empty value.
+    line that still belongs to the value: indented deeper, inside open quotes or brackets, or below an empty value.
     """
     # shortcut: finds secrets by name or shape only, so do not point this at real apps without extending it
     shown, hidden = [], []
     start, end = text.find("-----BEGIN "), text.find("-----END ")
     in_key_file = end != -1 and (start == -1 or end < start)  # the text starts in the middle of a key
-    secret_margin, depth, list_below = None, 0, False
+    margin, depth, quote, value_below, list_below = None, 0, None, False, False  # of the last secret, if still going on
     for line in text.replace("\r\n", "\n").split("\n"):
         content = line.strip()
-        margin = len(line) - len(line.lstrip())
+        indent = len(line) - len(line.lstrip())
         in_key_file = in_key_file or "-----BEGIN " in line
-        belongs_to_secret = secret_margin is not None and (
-            depth > 0 or not content or margin > secret_margin or (list_below and content.startswith("-"))
+        name = SECRET_NAME.search(line)
+        goes_on = margin is not None and bool(
+            not content or depth or quote or value_below or indent > margin or (list_below and content.startswith("-"))
         )
-        if in_key_file or belongs_to_secret:
+        if in_key_file or goes_on:
             hidden.append(line)
             shown.append("[hidden]" if content else "")
-            depth += open_brackets(line)
-            if "-----END " in line:
-                in_key_file = False
+        else:
+            visible = line[: name.end()] if name else line
+            hidden += [line[name.end() :]] if name else []
+            hidden += SECRET_VALUES.findall(visible)
+            shown.append(SECRET_VALUES.sub("[hidden]", visible) + (" [hidden]" if name else ""))
+        if "-----END " in line:
+            in_key_file = False
+        if not content:
             continue
-        secret_margin = None
-        if name := SECRET_NAME.search(line):
-            value, line = line[name.end() :], line[: name.end()]
-            hidden.append(value)
-            secret_margin, depth, list_below = margin, open_brackets(value), not value.strip()
-        hidden += SECRET_VALUES.findall(line)
-        shown.append(SECRET_VALUES.sub("[hidden]", line) + (" [hidden]" if name else ""))
+        if name or goes_on:
+            if not goes_on:
+                margin, depth, quote, list_below = indent, 0, None, False
+            depth, quote = scan(line if goes_on else line[name.end() :], depth, quote)
+            value_below = content.endswith((":", "\\")) or bool(name and not line[name.end() :].strip())
+            if name:
+                margin, list_below = min(margin, indent), list_below or value_below
+        else:
+            margin = None
     return "\n".join(shown), hidden
 
 
@@ -200,6 +225,12 @@ def config_changes(container):
     if old_secrets != new_secrets:
         changes.insert(0, "Hidden secret values also changed.")  # first, so shortening cannot remove it
     return shorten("\n".join(changes), MAX_DIFF) or "No changes since it last worked."
+
+
+def make_data_folder():
+    """Backups and settings hold real data and passwords, so only this account may open the folder they are in."""
+    DATA.mkdir(mode=0o700, exist_ok=True)
+    DATA.chmod(0o700)
 
 
 # --- backups ---
