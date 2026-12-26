@@ -1,0 +1,7 @@
+{
+  "db_host": "db",
+  "db_port": 5432,
+  "db_name": "shop",
+  "db_user": "shop",
+  "db_password": "demo-password"
+}

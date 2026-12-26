@@ -1,0 +1,34 @@
+# Demo shop that Container Medic looks after. The password is fake and the database is not reachable from outside.
+name: medic-shop
+services:
+  web:
+    build: ./web
+    container_name: shop-web
+    init: true
+    ports: ["127.0.0.1:8080:8000"]
+    labels:
+      medic.enabled: "true"
+      medic.config: /app/settings.json
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000', timeout=4)"]
+      interval: 5s
+      timeout: 5s
+      retries: 2
+    depends_on:
+      db:
+        condition: service_healthy
+  db:
+    image: postgres:17-alpine
+    container_name: shop-db
+    environment:
+      POSTGRES_DB: shop
+      POSTGRES_USER: shop
+      POSTGRES_PASSWORD: demo-password
+    volumes: ["./db/init.sql:/docker-entrypoint-initdb.d/init.sql:ro"]
+    labels:
+      medic.enabled: "true"
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "shop"]
+      interval: 5s
+      timeout: 5s
+      retries: 2
