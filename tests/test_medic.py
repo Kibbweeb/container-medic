@@ -177,6 +177,8 @@ def test_settings_edited_after_startup_are_not_saved_as_good(shop):
         "PASSWORD='one\\'\"'\ntwo\nhunter2\"",
         '5" disk, password="one\nhunter2"',
         'password: 5" disk\ntoken: "one\nhunter2"',
+        'password: 5" disk, token: "one\nhunter2"',
+        "password: x, SECRET=\nhunter2",
         "users' list, SECRET=[\"it's\",\n\"hunter2\"]",
         "password:\nhunter2",
         "password:\nsecret:\nhunter2",
@@ -417,7 +419,7 @@ def test_no_secret_survives_in_random_shell_and_python_settings():
         value = "".join(noise[:4]) + "hunter2" + "".join(noise[4:])
         python = value.replace("\\", "\\\\").replace('"""', "").rstrip('"')
         prefix = chance.choice(["", "b", "rb", "f"])
-        before = chance.choice(["", "", "it's ", "users' ", '5" ', "'a' ", 'token: 5" disk\n', "token=users' [\n", "tokens: [{\n"])
+        before = chance.choice(["", "", "it's ", "users' ", '5" ', "'a' ", 'token: 5" disk\n', 'token: 5" disk, ', "token=it's pwd=[ ", "token=users' [\n", "tokens: [{\n"])
         for version in (f"HOST=db\n{before}DB_PASSWORD={shlex.quote(value)}\nPORT=1", f'{before}password = {prefix}"""{python}"""\nport = 1'):
             assert "hunter2" not in containers.redact(version), version
 
@@ -443,7 +445,7 @@ def test_secrets_over_several_log_lines_are_hidden(shop, monkeypatch):
     assert "hunter2" not in shown and shown.endswith("Z ready") and len(shown.split("\n")) == 50
 
 
-@pytest.mark.parametrize("piece", ["a", " ", "\t", "\n", " \n", "[", "password", "password:\n ", "token:[", "token:[\n", "token=['\n", "a='token=[\"\n", "token:{", 'token:"', "://a:", "-----BEGIN A-----", "secret: |\n ", "bearer "])
+@pytest.mark.parametrize("piece", ["a", " ", "\t", "\n", " \n", "[", "password", "password:\n ", "token:", "token: '", "a='token=\"", "token:[", "token:[\n", "token=['\n", "a='token=[\"\n", "token:{", 'token:"', "://a:", "-----BEGIN A-----", "secret: |\n ", "bearer "])
 def test_hostile_text_cannot_freeze_the_agent(piece):
     started = time.monotonic()
     containers.redact(piece * (containers.MAX_BYTES // len(piece)))

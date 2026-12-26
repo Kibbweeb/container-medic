@@ -81,23 +81,31 @@ def scan(text, reading):
     return Reading(prose, raw, once, depth, quote)
 
 
-def read_value(line, start):
-    """All readings of the value that starts at this position."""
-    readings, prose = [], line[start - 1] == ":"
-    for raw in (False, True):
-        # The name can be inside a quoted text itself, as in "host=db password=x".
-        around = scan(line[:start], Reading(True, raw)).quote
-        readings.append(scan(line[start:], Reading(prose, raw, quote=around)))
-        # That quote can also be a stray one, so follow a value with its own quotes or brackets separately.
-        if OWN_START.match(line, start):
-            readings.append(scan(line[start:], Reading(prose, raw, once=True)))
-    return [reading for reading in readings if reading]
-
-
 def merge(readings):
     """Keep the deepest of each kind. It stays open the longest, and the list cannot grow with the text."""
     deepest_last = sorted(readings, key=lambda reading: reading.depth)
     return list({reading._replace(depth=0): reading for reading in deepest_last}.values())
+
+
+def follow(text, readings):
+    return [after for reading in readings if (after := scan(text, reading))]
+
+
+def read_values(line, names, readings):
+    """Follow the values that are still going on, and start new readings after every secret name in the line."""
+    # A name can be inside a quoted text itself, as in "host=db password=x".
+    around = [Reading(prose=True, raw=raw) for raw in (False, True)]
+    start = 0
+    for name in names:
+        part, start = line[start : name.end()], name.end()
+        around, readings = follow(part, around), follow(part, readings)
+        prose = part[-1] == ":"
+        readings = readings + [reading._replace(prose=prose, depth=0) for reading in around]
+        # The quote around it can also be a stray one, so follow a value with its own quotes or brackets separately.
+        if OWN_START.match(line, start):
+            readings += [Reading(prose, raw, once=True) for raw in (False, True)]
+        readings = merge(readings)
+    return follow(line[start:], readings)
 
 
 def hide(text):
@@ -115,7 +123,7 @@ def hide(text):
         content = line.strip()
         indent = len(line) - len(line.lstrip())
         in_key_file = in_key_file or "-----BEGIN " in line
-        name = SECRET_NAME.search(line)
+        names = list(SECRET_NAME.finditer(line))
         goes_on = margin is not None and (
             any(reading.is_open for reading in readings)
             or not content
@@ -127,24 +135,21 @@ def hide(text):
             hidden.append(line)
             shown.append("[hidden]" if content else "")
         else:
-            visible = line[: name.end()] if name else line
-            hidden += [line[name.end() :]] if name else []
+            visible = line[: names[0].end()] if names else line
+            hidden += [line[names[0].end() :]] if names else []
             hidden += SECRET_VALUES.findall(visible)
-            shown.append(SECRET_VALUES.sub("[hidden]", visible) + (" [hidden]" if name else ""))
+            shown.append(SECRET_VALUES.sub("[hidden]", visible) + (" [hidden]" if names else ""))
         if "-----END " in line:
             in_key_file = line.rfind("-----BEGIN ") > line.rfind("-----END ")
         if not content:
             continue
-        if name or goes_on:
+        if names or goes_on:
             if not goes_on:
                 margin, list_below = indent, False
                 readings = []
-            readings = [after for reading in readings if (after := scan(line, reading))]
-            if name:
-                # Also when an earlier secret seems to go on, because that may be a misreading.
-                readings = merge(readings + read_value(line, name.end()))
-            value_below = content.endswith((":", "\\")) or bool(name and not line[name.end() :].strip())
-            if name:
+            readings = read_values(line, names, readings)
+            value_below = content.endswith((":", "\\")) or bool(names and not line[names[-1].end() :].strip())
+            if names:
                 margin, list_below = min(margin, indent), list_below or value_below
         else:
             margin = None
