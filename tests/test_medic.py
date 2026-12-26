@@ -4,6 +4,7 @@ import itertools
 import json
 import os
 import random
+import shlex
 import tarfile
 import time
 from datetime import UTC, datetime, timedelta
@@ -164,7 +165,13 @@ def test_settings_edited_after_startup_are_not_saved_as_good(shop):
         "password: [a]hunter2",
         "tokens:\n- one\n- hunter2\nport: 1",
         "hunter2\n-----END PRIVATE KEY-----\nready",
+        "-----BEGIN A-----\nx\n-----END A----------BEGIN B-----\nhunter2\n-----END B-----",
         'SECRET="one\nhunter2"',
+        'password = b"""one\nhunter2"""',
+        'password = """one "two\nhunter2"""',
+        "password = b'one\\\nhunter2'",
+        "PASSWORD=$'one\nhunter2'",
+        'PASSWORD=one"two\nhunter2"',
         "password:\nhunter2",
         "password:\nsecret:\nhunter2",
         "PASSWORD=one\\\nhunter2",
@@ -397,8 +404,20 @@ def test_no_secret_survives_in_random_settings():
             assert shown.count("\n") == version.count("\n")
 
 
-def test_an_apostrophe_does_not_hide_the_rest_of_the_log():
-    assert containers.redact("password: don't know\nshop started") == "password: [hidden]\nshop started"
+def test_no_secret_survives_in_random_shell_and_python_settings():
+    chance = random.Random(2)
+    for _ in range(3000):
+        noise = [chance.choice(["a", " ", "[", "}", '"', "'", "\\", "\n", "=", "b", "$"]) for _ in range(8)]
+        value = "".join(noise[:4]) + "hunter2" + "".join(noise[4:])
+        python = value.replace("\\", "\\\\").replace('"""', "").rstrip('"')
+        prefix = chance.choice(["", "b", "rb", "f"])
+        for version in (f"HOST=db\nDB_PASSWORD={shlex.quote(value)}\nPORT=1", f'password = {prefix}"""{python}"""\nport = 1'):
+            assert "hunter2" not in containers.redact(version), version
+
+
+@pytest.mark.parametrize("line", ["password: don't know", 'connect("host=db password=x") failed', "secret = b'x'", 'token: ""'])
+def test_ordinary_lines_do_not_hide_the_rest_of_the_log(line):
+    assert containers.redact(f"{line}\nshop started").endswith("\nshop started")
 
 
 @pytest.mark.skipif(os.name == "nt", reason="Windows does not use these permissions")

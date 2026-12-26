@@ -28,24 +28,31 @@ SECRET_NAME = re.compile(
 SECRET_VALUES = re.compile(r"(?<=:)(?<!://)\S{1,2000}(?=@)|(?<=bearer )\S+", re.I)
 
 
+MARK = re.compile(r"""\\.|'{3}|"{3}|['"\[{(\]})]""")
+STRING_PREFIX = re.compile(r"(?<![a-z])(?:[brfu]|[bf]r|r[bf])$", re.I)  # as in b"..." and rb"..."
+
+
+def is_apostrophe(text, position):
+    """True for "don't", False for b'text'."""
+    around = text[max(position - 1, 0) : position] + text[position + 1 : position + 2]
+    return len(around) == 2 and around.isalpha() and not STRING_PREFIX.search(text[max(position - 3, 0) : position])
+
+
 def scan(text, depth, quote):
     """Follow brackets and quotes. Returns how many brackets are open, and the open quote mark if there is one."""
-    before, escaped = "", False
-    for char in text:
-        if escaped:
-            escaped = False
-        elif char == "\\":
-            escaped = True
-        elif quote:
-            quote = None if char == quote else quote
-        elif char in "\"'" and (before in "[{(,:=" or before == char):  # not the apostrophe in "don't"
-            quote = char
-        elif char in "[{(":
+    position = 0
+    while found := MARK.search(text, position):
+        mark, position = found[0], found.end()
+        if quote:
+            if mark.startswith(quote):
+                position, quote = found.start() + len(quote), None
+        elif mark[0] in "\"'":
+            if mark != "'" or not is_apostrophe(text, found.start()):
+                quote = mark
+        elif mark in "[{(":
             depth += 1
-        elif char in "]})":
+        elif mark in "]})":
             depth = max(depth - 1, 0)
-        if not char.isspace():
-            before = char
     return depth, quote
 
 
@@ -77,12 +84,13 @@ def hide(text):
             hidden += SECRET_VALUES.findall(visible)
             shown.append(SECRET_VALUES.sub("[hidden]", visible) + (" [hidden]" if name else ""))
         if "-----END " in line:
-            in_key_file = False
+            in_key_file = line.rfind("-----BEGIN ") > line.rfind("-----END ")
         if not content:
             continue
         if name or goes_on:
             if not goes_on:
-                margin, depth, quote, list_below = indent, 0, None, False
+                # The name can be inside a quoted text itself, as in "host=db password=x".
+                margin, depth, quote, list_below = indent, 0, scan(line[: name.end()], 0, None)[1], False
             depth, quote = scan(line if goes_on else line[name.end() :], depth, quote)
             value_below = content.endswith((":", "\\")) or bool(name and not line[name.end() :].strip())
             if name:
