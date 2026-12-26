@@ -7,6 +7,7 @@ import time
 from datetime import UTC, datetime
 from functools import cache
 from pathlib import Path
+from typing import NamedTuple
 
 import docker
 from docker.errors import NotFound
@@ -32,28 +33,65 @@ MARK = re.compile(r"""\\.|'{3}|"{3}|['"\[{(\]})]""")
 STRING_PREFIX = re.compile(r"(?<![a-z])(?:[brfu]|[bf]r|r[bf])$", re.I)  # as in b"..." and rb"..."
 
 
+OWN_START = re.compile(r"\s*(?:[bf]r|r[bf]|[brfu]|\$)?['\"\[{(]", re.I)
+
+
 def is_apostrophe(text, position):
     """True for "don't", False for b'text'."""
     around = text[max(position - 1, 0) : position] + text[position + 1 : position + 2]
     return len(around) == 2 and around.isalpha() and not STRING_PREFIX.search(text[max(position - 3, 0) : position])
 
 
-def scan(text, depth, quote):
-    """Follow brackets and quotes. Returns how many brackets are open, and the open quote mark if there is one."""
+class Reading(NamedTuple):
+    """One way to understand a value. Formats disagree about quotes, so several are followed at the same time."""
+
+    prose: bool  # an apostrophe between letters does not start a text
+    raw: bool  # a backslash means nothing inside single quotes, as in shell and YAML
+    once: bool = False  # follow only the first text or group, whatever surrounds it
+    depth: int = 0
+    quote: str | None = None
+
+    @property
+    def is_open(self):
+        return self.depth > 0 or self.quote is not None
+
+
+def scan(text, reading):
+    """Follow brackets and quotes to the end of the text. Returns None if a "once" value ended before that."""
+    prose, raw, once, depth, quote = reading
     position = 0
     while found := MARK.search(text, position):
         mark, position = found[0], found.end()
-        if quote:
+        if mark[0] == "\\":
+            if raw and quote and quote[0] == "'":
+                position = found.start() + 1
+        elif quote:
             if mark.startswith(quote):
                 position, quote = found.start() + len(quote), None
         elif mark[0] in "\"'":
-            if mark != "'" or not is_apostrophe(text, found.start()):
+            if mark != "'" or not (prose and is_apostrophe(text, found.start())):
                 quote = mark
         elif mark in "[{(":
             depth += 1
-        elif mark in "]})":
+        else:
             depth = max(depth - 1, 0)
-    return depth, quote
+        # Shell joins texts that touch, as in 'one'"two", so the value goes on if another one follows directly.
+        if once and not depth and not quote and text[position : position + 1] not in ("'", '"'):
+            return None
+    return Reading(prose, raw, once, depth, quote)
+
+
+def read_value(line, start):
+    """All readings of the value that starts at this position."""
+    readings, prose = [], line[start - 1] == ":"
+    for raw in (False, True):
+        # The name can be inside a quoted text itself, as in "host=db password=x".
+        around = scan(line[:start], Reading(True, raw)).quote
+        readings.append(scan(line[start:], Reading(prose, raw, quote=around)))
+        # That quote can also be a stray one, so follow a value with its own quotes or brackets separately.
+        if OWN_START.match(line, start):
+            readings.append(scan(line[start:], Reading(prose, raw, once=True)))
+    return [reading for reading in readings if reading]
 
 
 def hide(text):
@@ -66,14 +104,15 @@ def hide(text):
     shown, hidden = [], []
     start, end = text.find("-----BEGIN "), text.find("-----END ")
     in_key_file = end != -1 and (start == -1 or end < start)  # the text starts in the middle of a key
-    margin, depth, quote, value_below, list_below = None, 0, None, False, False  # of the last secret, if still going on
+    margin, readings, value_below, list_below = None, [], False, False  # of the last secret, if it is still going on
     for line in text.replace("\r\n", "\n").split("\n"):
         content = line.strip()
         indent = len(line) - len(line.lstrip())
         in_key_file = in_key_file or "-----BEGIN " in line
         name = SECRET_NAME.search(line)
-        goes_on = margin is not None and bool(
-            not content or depth or quote or value_below or indent > margin or (list_below and content.startswith("-"))
+        is_open = margin is not None and any(reading.is_open for reading in readings)
+        goes_on = margin is not None and (
+            is_open or not content or value_below or indent > margin or (list_below and content.startswith("-"))
         )
         if in_key_file or goes_on:
             hidden.append(line)
@@ -89,9 +128,11 @@ def hide(text):
             continue
         if name or goes_on:
             if not goes_on:
-                # The name can be inside a quoted text itself, as in "host=db password=x".
-                margin, depth, quote, list_below = indent, 0, scan(line[: name.end()], 0, None)[1], False
-            depth, quote = scan(line if goes_on else line[name.end() :], depth, quote)
+                margin, list_below = indent, False
+            if name and not is_open:
+                readings = read_value(line, name.end())
+            else:
+                readings = [after for reading in readings if (after := scan(line, reading))]
             value_below = content.endswith((":", "\\")) or bool(name and not line[name.end() :].strip())
             if name:
                 margin, list_below = min(margin, indent), list_below or value_below

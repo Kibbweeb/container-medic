@@ -172,6 +172,11 @@ def test_settings_edited_after_startup_are_not_saved_as_good(shop):
         "password = b'one\\\nhunter2'",
         "PASSWORD=$'one\nhunter2'",
         'PASSWORD=one"two\nhunter2"',
+        "PASSWORD=one'two\nhunter2'",
+        "secrets:\n  PASSWORD=one'two\nhunter2'",
+        "PASSWORD='one\\'\"'\ntwo\nhunter2\"",
+        '5" disk, password="one\nhunter2"',
+        "users' list, SECRET=[\"it's\",\n\"hunter2\"]",
         "password:\nhunter2",
         "password:\nsecret:\nhunter2",
         "PASSWORD=one\\\nhunter2",
@@ -411,11 +416,12 @@ def test_no_secret_survives_in_random_shell_and_python_settings():
         value = "".join(noise[:4]) + "hunter2" + "".join(noise[4:])
         python = value.replace("\\", "\\\\").replace('"""', "").rstrip('"')
         prefix = chance.choice(["", "b", "rb", "f"])
-        for version in (f"HOST=db\nDB_PASSWORD={shlex.quote(value)}\nPORT=1", f'password = {prefix}"""{python}"""\nport = 1'):
+        before = chance.choice(["", "", "it's ", "users' ", '5" ', "'a' "])
+        for version in (f"HOST=db\n{before}DB_PASSWORD={shlex.quote(value)}\nPORT=1", f'{before}password = {prefix}"""{python}"""\nport = 1'):
             assert "hunter2" not in containers.redact(version), version
 
 
-@pytest.mark.parametrize("line", ["password: don't know", 'connect("host=db password=x") failed', "secret = b'x'", 'token: ""'])
+@pytest.mark.parametrize("line", ["password: don't know", 'connect("host=db password=x") failed', "secret = b'x'", 'token: ""', """args='{"password":"x"}'"""])
 def test_ordinary_lines_do_not_hide_the_rest_of_the_log(line):
     assert containers.redact(f"{line}\nshop started").endswith("\nshop started")
 
