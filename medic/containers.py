@@ -94,6 +94,12 @@ def read_value(line, start):
     return [reading for reading in readings if reading]
 
 
+def merge(readings):
+    """Keep the deepest of each kind. It stays open the longest, and the list cannot grow with the text."""
+    deepest_last = sorted(readings, key=lambda reading: reading.depth)
+    return list({reading._replace(depth=0): reading for reading in deepest_last}.values())
+
+
 def hide(text):
     """Text that is safe to share, and the list of what was hidden. Unsure means hidden.
 
@@ -110,9 +116,12 @@ def hide(text):
         indent = len(line) - len(line.lstrip())
         in_key_file = in_key_file or "-----BEGIN " in line
         name = SECRET_NAME.search(line)
-        is_open = margin is not None and any(reading.is_open for reading in readings)
         goes_on = margin is not None and (
-            is_open or not content or value_below or indent > margin or (list_below and content.startswith("-"))
+            any(reading.is_open for reading in readings)
+            or not content
+            or value_below
+            or indent > margin
+            or (list_below and content.startswith("-"))
         )
         if in_key_file or goes_on:
             hidden.append(line)
@@ -129,10 +138,11 @@ def hide(text):
         if name or goes_on:
             if not goes_on:
                 margin, list_below = indent, False
-            if name and not is_open:
-                readings = read_value(line, name.end())
-            else:
-                readings = [after for reading in readings if (after := scan(line, reading))]
+                readings = []
+            readings = [after for reading in readings if (after := scan(line, reading))]
+            if name:
+                # Also when an earlier secret seems to go on, because that may be a misreading.
+                readings = merge(readings + read_value(line, name.end()))
             value_below = content.endswith((":", "\\")) or bool(name and not line[name.end() :].strip())
             if name:
                 margin, list_below = min(margin, indent), list_below or value_below
