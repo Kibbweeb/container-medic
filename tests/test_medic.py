@@ -1,7 +1,9 @@
 """Runs without Docker, a network or an API key: the model and the containers are fakes."""
 import io
+import itertools
 import json
 import tarfile
+import time
 from types import SimpleNamespace
 
 import httpx
@@ -19,11 +21,11 @@ from medic.graph import build
 STARTED = "2026-01-01T12:00:00.123456789Z"
 
 
-def archive(text):
+def archive(text, kind=tarfile.REGTYPE):
     buffer = io.BytesIO()
     with tarfile.open(fileobj=buffer, mode="w") as tar:
         info = tarfile.TarInfo("settings.json")
-        info.size = len(text)
+        info.size, info.type = len(text), kind
         tar.addfile(info, io.BytesIO(text.encode()))
     return buffer.getvalue()
 
@@ -33,13 +35,13 @@ class FakeContainer:
         self.name, self.status, self.config, self.edited = name, "running", config, edited
         self.labels = {"medic.config": "/app/settings.json"} if config else {}
         self.attrs = {"State": {"Health": {"Status": health}, "StartedAt": STARTED}, "NetworkSettings": {"Networks": {}}}
-        self.restarts, self.mode = 0, 0o644
+        self.restarts = 0
 
     def logs(self, **_):
         return b"ERROR failed to resolve host 'db-old'"
 
     def get_archive(self, _):
-        return [archive(self.config)], {"mtime": self.edited, "mode": self.mode, "size": len(self.config)}
+        return [archive(self.config)], {"mtime": self.edited}
 
     def put_archive(self, _, data):
         self.config = containers.config_text(data)
@@ -144,6 +146,13 @@ def test_settings_edited_after_startup_are_not_saved_as_good(shop):
         "password: correct horse hunter2",
         "DB_PASSWORD=abc,hunter2",
         "Server=db;Pwd=hunter2;",
+        "postgres://me@corp:hunter2@db/shop",
+        "-----BEGIN PRIVATE KEY-----\nhunter2\n-----END PRIVATE KEY-----",
+        "-----BEGIN PRIVATE KEY-----\nhunter2",
+        "db:\n  password: |\n    one\n\n    hunter2\n  port: 1",
+        "db:\r\n  password: |\r\n    one\r\n\r\n    hunter2\r\n  port: 1",
+        '"tokens": [\n  "hunter2"\n]',
+        '"credentials": {\n  "user": "hunter2"\n}',
     ],
 )
 def test_secrets_are_hidden(text):
@@ -342,14 +351,50 @@ def test_page_explains_when_there_is_nothing_to_show(shop, monkeypatch):
     assert "Nothing has broken yet" in page and "Docker is not answering" in page
 
 
-@pytest.mark.parametrize("mode, size", [(1 << 31 | 0o755, 10), (1 << 27 | 0o777, 10), (0o644, 2_000_000)])
-def test_folders_links_and_huge_settings_do_not_stop_the_watcher(shop, monkeypatch, mode, size):
+def test_hiding_secrets_keeps_the_settings_around_them():
+    text = "db:\n  password: |\n    one\n    two\n  port: 5432"
+    assert containers.redact(text) == "db:\n  password: [hidden]\n  port: 5432"
+
+
+@pytest.mark.parametrize("piece", ["a", "password", "token:[", "token:{", 'token:"', "://a:", "-----BEGIN A-----", "secret: |\n ", "bearer "])
+def test_hostile_text_cannot_freeze_the_agent(piece):
+    started = time.monotonic()
+    containers.redact(piece * (containers.MAX_BYTES // len(piece)))
+    assert time.monotonic() - started < 3
+
+
+@pytest.mark.parametrize(
+    "received",
+    [archive("", tarfile.DIRTYPE), archive("", tarfile.SYMTYPE), archive("x" * 70_000), b"not a tar file", b""],
+    ids=["folder", "link", "too big", "garbage", "nothing"],
+)
+def test_unusual_settings_paths_do_not_stop_the_watcher(shop, monkeypatch, received):
     good = containers.last_good_copy(shop).read_bytes()
-    monkeypatch.setattr(shop, "get_archive", lambda _: ([b"not a tar file"], {"mtime": shop.edited, "mode": mode, "size": size}))
+    monkeypatch.setattr(shop, "get_archive", lambda _: ([received], {"mtime": shop.edited}))
     containers.save_last_good()
     assert containers.last_good_copy(shop).read_bytes() == good
     assert "not a normal file" in containers.config_changes(shop)
     assert agent.run_tool("read_config", '{"container": "shop-web"}').startswith("Error")
+
+
+def test_reading_stops_when_a_file_never_ends(shop, monkeypatch):
+    monkeypatch.setattr(shop, "get_archive", lambda _: (itertools.repeat(b"x" * 1000), {"size": 10}))
+    with pytest.raises(ValueError):
+        containers.fetch_config(shop)
+
+
+def test_changed_secrets_are_mentioned_but_never_shown(shop):
+    shop.config = '{"db_host": "db",\n"db_password": "old-hunter2"}'
+    containers.save_last_good()
+    shop.config = '{"db_host": "db-old",\n"db_password": "new-hunter2"}'
+    changes = containers.config_changes(shop)
+    assert "db-old" in changes and "Hidden secret values also changed" in changes and "hunter2" not in changes
+
+
+def test_half_a_log_line_is_dropped(shop, monkeypatch):
+    line = b"password=" + b"x" * containers.MAX_BYTES + b"hunter2\nlast line"
+    monkeypatch.setattr(shop, "logs", lambda **_: line)
+    assert containers.read_logs("shop-web") == "last line"
 
 
 def test_page_refuses_other_host_names(shop):

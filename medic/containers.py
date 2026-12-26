@@ -14,18 +14,28 @@ from docker.errors import NotFound
 DATA = Path(__file__).parent.parent / "data"
 MAX_CHARS = 4000
 MAX_DIFF = 2500  # leaves room for the explanation in one Telegram message
-MAX_CONFIG_BYTES = 1_000_000
-NOT_A_FILE = 0x8F280000  # the bits Docker sets for folders, links, devices and so on
+MAX_BYTES = 64_000  # the most of a settings file or log that is ever read
+TAR_EXTRA = 10_240  # headers and padding around the file
 BROKEN = ("unhealthy", "exited", "dead", "paused", "restarting")
 
+# Every repeat is limited, so text written to be slow to search cannot freeze the agent.
+SECRET_NAME = (
+    r"(?:password|passwd|pwd|passphrase|secret|token|credential|authorization|(?:api|access|private)_?key)[\w.-]{0,64}[\"']?"
+)
 # shortcut: hides common secret formats only, extend it before pointing this at real apps
 SECRETS = [
-    (re.compile(r"(://[^:/\s@]*:)[^@\s]+(?=@)"), r"\1[hidden]"),
-    (re.compile(r"(bearer\s+)\S+", re.I), r"\1[hidden]"),
+    # Key files, including one whose end is missing
+    (re.compile(r"-----BEGIN [^-\n]{1,64}-----.*?(?:-----END [^-\n]{1,64}-----|\Z)", re.S), "[hidden]"),
+    # YAML text blocks: "password: |" and the indented lines below it
+    (re.compile(rf"^([ \t]*)(.*{SECRET_NAME}[ \t]*:[ \t]*)[|>].*(?:\n(?:\1[ \t]+.*|[ \t]*$))+", re.M | re.I), r"\1\2[hidden]"),
+    # Addresses: ://user:password@host
+    (re.compile(r"(://[^:/\s]{0,256}:)\S{1,2000}(?=@)"), r"\1[hidden]"),
+    (re.compile(r"(bearer\s{1,8})\S+", re.I), r"\1[hidden]"),
+    # name: value, where the value is quoted, a list, a group or the rest of the line
     (
         re.compile(
-            r"""(["']?[\w.-]*(?:password|passwd|pwd|passphrase|secret|token|credential|authorization|(?:api|access|private)_?key)[\w.-]*["']?\s*[:=]\s*)"""
-            r"""("(?:\\.|[^"\\])*"|'[^']*'|[^\r\n]+)""",
+            rf"({SECRET_NAME}\s{{0,64}}[:=]\s{{0,64}})"
+            r"""("(?:\\.|[^"\\])*"|'[^']*'|\[[^\]]{0,4000}\]|\{[^{}]{0,4000}\}|[^\r\n]+)""",
             re.I,
         ),
         r"\1[hidden]",
@@ -34,6 +44,7 @@ SECRETS = [
 
 
 def redact(text):
+    text = text.replace("\r\n", "\n")
     for pattern, replacement in SECRETS:
         text = pattern.sub(replacement, text)
     return text
@@ -101,10 +112,24 @@ def fetch_config(container):
         chunks, details = container.get_archive(config_path(container))
     except NotFound:
         return None, None
-    # The app inside the container controls this path, so check it before reading.
-    if details["mode"] & NOT_A_FILE or details["size"] > MAX_CONFIG_BYTES:
-        raise ValueError(f"the settings path of '{container.name}' is not a normal file under 1 MB")
-    return b"".join(chunks), details
+    # The app inside the container controls this path, so trust only what arrives, not the details.
+    archive = b""
+    for chunk in chunks:
+        archive += chunk
+        if len(archive) > MAX_BYTES + TAR_EXTRA:
+            break
+    if not is_small_file(archive):
+        raise ValueError(f"the settings path of '{container.name}' is not a normal file under {MAX_BYTES // 1000} KB")
+    return archive, details
+
+
+def is_small_file(archive):
+    try:
+        with tarfile.open(fileobj=io.BytesIO(archive)) as tar:
+            members = tar.getmembers()
+    except tarfile.TarError:
+        return False
+    return len(members) == 1 and members[0].isreg() and members[0].size <= MAX_BYTES and len(archive) > members[0].size
 
 
 def config_text(archive):
@@ -135,17 +160,24 @@ def save_last_good():
         unfinished.replace(copy)
 
 
+def changed_lines(old, new):
+    return list(difflib.unified_diff(old.splitlines(), new.splitlines(), "last working", "current", lineterm="", n=0))
+
+
 def config_changes(container):
     copy = last_good_copy(container)
     if not copy.exists():
         return "No last working copy is saved."
-    old = config_text(copy.read_bytes()).splitlines()
+    old = config_text(copy.read_bytes())
     try:
-        new = config_text(fetch_config(container)[0]).splitlines()
+        new = config_text(fetch_config(container)[0])
     except ValueError as error:
         return f"Cannot compare: {error}."
-    diff = "\n".join(difflib.unified_diff(old, new, "last working", "current", lineterm="", n=0))
-    return shorten(redact(diff), MAX_DIFF) or "No changes since it last worked."
+    # Hide secrets before comparing: a changed line on its own may not show that it belongs to a secret.
+    shown = changed_lines(redact(old), redact(new))
+    if len(changed_lines(old, new)) > len(shown):
+        shown.append("Hidden secret values also changed.")
+    return shorten("\n".join(shown), MAX_DIFF) or "No changes since it last worked."
 
 
 # --- tools the agent can use to look around ---
@@ -161,8 +193,11 @@ def list_containers():
 
 
 def read_logs(container):
-    logs = get(container).logs(tail=50, timestamps=True).decode(errors="replace")
-    return redact(logs)[-MAX_CHARS:] or "The log is empty."
+    logs = get(container).logs(tail=50, timestamps=True)
+    if len(logs) > MAX_BYTES:
+        # Drop the line that gets cut in half: a secret in it could have lost its name.
+        logs = logs[-MAX_BYTES:].partition(b"\n")[2]
+    return redact(logs.decode(errors="replace"))[-MAX_CHARS:] or "There are no readable log lines."
 
 
 def read_config(container):

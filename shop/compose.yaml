@@ -29,6 +29,7 @@ services:
       medic.enabled: "true"
     healthcheck:
       test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "shop"]
+      start_period: 30s # the first start has to create the database
       interval: 5s
       timeout: 5s
       retries: 2
